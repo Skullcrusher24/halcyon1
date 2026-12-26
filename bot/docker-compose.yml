@@ -23,14 +23,21 @@ services:
       HALCYON_DOMAINS_FILE: /data/domains.txt
       COMMUNITY_LINKS_CHANNEL_ID: ${COMMUNITY_LINKS_CHANNEL_ID:-}
       BYOD_MAX_PER_DAY: ${BYOD_MAX_PER_DAY:-3}
+      # --- link dispenser panel (auto-refreshed in place on boot) ---
+      DISPENSE_CHANNEL_ID: ${DISPENSE_CHANNEL_ID:-}
+      HALCYON_DISPENSE_PANEL_FILE: /data/state/dispense-panel.json
       # --- #status board + "Check a link" button ---
       STATUS_CHANNEL_ID: ${STATUS_CHANNEL_ID:-}
       STATUS_INTERVAL_MIN: ${STATUS_INTERVAL_MIN:-5}
       HALCYON_GATE_URL: ${HALCYON_GATE_URL:-}
+      # Backend /healthz URL(s), comma-separated — end-to-end "can it actually proxy" check
+      HALCYON_BACKEND_HEALTH_URL: ${HALCYON_BACKEND_HEALTH_URL:-}
       # --- status outage alerts (ops channel) ---
       STATUS_ALERT_CHANNEL_ID: ${STATUS_ALERT_CHANNEL_ID:-}
       STATUS_ALERT_ROLE_ID: ${STATUS_ALERT_ROLE_ID:-}
       STATUS_CONFIRM_THRESHOLD: ${STATUS_CONFIRM_THRESHOLD:-2}
+      # Also watch each healthy mirror's /games.json catalog (Games tab). Set to 0 to disable.
+      GAMES_CHECK: ${GAMES_CHECK:-1}
       # --- new-link auto-announce ---
       LINKS_CHANNEL_ID: ${LINKS_CHANNEL_ID:-}
       HALCYON_ANNOUNCED_FILE: /data/state/announced-links.json

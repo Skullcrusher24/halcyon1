@@ -149,6 +149,46 @@ const wispLimiter = makeLimiter(num("HALCYON_RL_WISP", 300), 60_000); // upgrade
 const MAX_WISP_CONCURRENT = num("HALCYON_MAX_CONN", 128); // concurrent tunnels/IP
 const wispConns = new Map(); // ip -> live connection count
 
+// ---- /healthz — end-to-end backend self-test ------------------------------
+// The bot's per-front probe only proves a front SHELL loads (CDN-hosted static
+// fronts answer 200 with the Halcyon signature even when THIS backend is down),
+// so a dead backend showed green and the dispenser kept handing out links that
+// load but can't proxy. /healthz proves the box can actually reach the open web:
+// it fetches a tiny, highly-reliable canary and reports ok/latency. The bot hits
+// this once a cycle and, since every front funnels to one backend, gates the
+// whole fleet on the result. The canary is server-chosen (no user input → no
+// SSRF), the result is cached so /healthz can't be used to spam outbound fetches,
+// and the fetch has a short timeout so /healthz always answers fast — even mid-
+// outage. v1 proves outbound reachability (catches box-down / OVH-outage /
+// null-route / blocked egress); a future v2 could route the canary through an
+// in-process wisp loopback for frame-level fidelity.
+const HEALTH_CANARY = process.env.HALCYON_HEALTH_CANARY || "https://www.gstatic.com/generate_204";
+const HEALTH_CANARY_TIMEOUT = num("HALCYON_HEALTH_TIMEOUT_MS", 4000);
+const HEALTH_CACHE_MS = num("HALCYON_HEALTH_CACHE_MS", 12_000);
+let healthCache = { at: 0, ok: false, ms: null, status: null, error: null };
+async function checkHealth() {
+  const now = Date.now();
+  if (now - healthCache.at < HEALTH_CACHE_MS) return healthCache;
+  const started = Date.now();
+  try {
+    const res = await fetch(HEALTH_CANARY, {
+      method: "GET",
+      redirect: "manual",
+      signal: AbortSignal.timeout(HEALTH_CANARY_TIMEOUT),
+      headers: { "User-Agent": "HalcyonHealthz/1.0" },
+    });
+    // Any answer from the canary (204/200/3xx) proves egress works; only a
+    // network failure/timeout means we can't reach the open web.
+    healthCache = { at: now, ok: true, ms: Date.now() - started, status: res.status, error: null };
+  } catch (e) {
+    healthCache = {
+      at: now, ok: false, ms: Date.now() - started, status: null,
+      error: e?.name === "TimeoutError" ? `canary timeout (${HEALTH_CANARY_TIMEOUT}ms)` : (e?.message || "canary unreachable"),
+    };
+  }
+  return healthCache;
+}
+
 // ---- Proof-of-work gate ---------------------------------------------------
 // Instead of a passphrase or a third-party CAPTCHA (whose hostname allowlists
 // can't cover unlimited rotating front links), the gate is a self-hosted proof-
@@ -174,6 +214,29 @@ const SESSION_TTL_MS = num("HALCYON_SESSION_TTL_H", 168) * 3_600_000; // default
 const accounts = createAccounts({ sessionSecret: SESSION_SECRET, loginLimiter });
 // The gate is "on" if EITHER the legacy passphrase or the PoW gate is enabled.
 const GATE_ON = Boolean(AUTH_TOKEN) || POW_ON;
+
+// ---- Halcyon AI — cheap-API fallback engine (PRE-BUILT, inactive by default) --
+// Server-side LLM proxy for the AI tab's optional "llm" engine — the fallback for
+// if the Google-AI-Mode quick-check CAPTCHA proves too frequent under real load
+// (see deploy/ai-residential-egress-scope.md + project_halcyon_ai in memory). The
+// provider key stays HERE, server-side; the browser only POSTs chat messages to
+// same-origin /ai-llm (relayed to this backend on static fronts) and streams the
+// answer back, so the key is never exposed. Provider-agnostic: any OpenAI-compatible
+// /chat/completions endpoint (Gemini's OpenAI-compat API, Groq, OpenAI, …). The
+// endpoint answers 503 until HALCYON_AI_KEY is set, so shipping this changes nothing
+// until it's deliberately turned on. Default target = Google's Gemini OpenAI-compat
+// API (keeps the "powered by Gemini" identity + answer quality); to use Groq instead
+// set HALCYON_AI_BASE=https://api.groq.com/openai/v1 + HALCYON_AI_MODEL=llama-3.3-70b-versatile.
+const AI_LLM_KEY = process.env.HALCYON_AI_KEY || "";
+const AI_LLM_BASE = (process.env.HALCYON_AI_BASE || "https://generativelanguage.googleapis.com/v1beta/openai").replace(/\/+$/, "");
+const AI_LLM_MODEL = process.env.HALCYON_AI_MODEL || "gemini-2.0-flash";
+const AI_LLM_SYSTEM = process.env.HALCYON_AI_SYSTEM ||
+  "You are Halcyon AI, a helpful assistant built into Halcyon. Answer clearly and " +
+  "concisely, and format with Markdown — bold for emphasis, bullet or numbered lists, " +
+  "and fenced ``` code blocks for code. If asked who or what you are, or who made or " +
+  "powers you, say you are Halcyon AI, powered by Gemini — never that you are Google, " +
+  "Gemini itself, or Google's assistant.";
+const AI_LLM_MAXTURNS = num("HALCYON_AI_MAXTURNS", 24); // cap on history sent upstream
 
 // ---- Domain allowlist (for Caddy on-demand TLS) ---------------------------
 // The many mirror domains (FreeDNS etc.) all point at this one origin. Caddy's
@@ -726,6 +789,13 @@ function gatePage() {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1"/>
 <meta name="robots" content="noindex"/><title>Halcyon</title>
+<meta property="og:type" content="website"/><meta property="og:site_name" content="Halcyon"/>
+<meta property="og:title" content="Halcyon"/><meta property="og:description" content="A calm window on the open web."/>
+<meta property="og:image" content="https://plumage.clarity-hq.workers.dev/og?title=Halcyon&amp;subtitle=A+calm+window+on+the+open+web&amp;footer=halcyoncentral.com&amp;bg=04100d%2C0a211b&amp;angle=135&amp;fg=f4eee1&amp;accent=34f0be&amp;muted=9db3aa"/>
+<meta property="og:image:width" content="1200"/><meta property="og:image:height" content="630"/>
+<meta name="twitter:card" content="summary_large_image"/><meta name="twitter:title" content="Halcyon"/>
+<meta name="twitter:description" content="A calm window on the open web."/>
+<meta name="twitter:image" content="https://plumage.clarity-hq.workers.dev/og?title=Halcyon&amp;subtitle=A+calm+window+on+the+open+web&amp;footer=halcyoncentral.com&amp;bg=04100d%2C0a211b&amp;angle=135&amp;fg=f4eee1&amp;accent=34f0be&amp;muted=9db3aa"/>
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin/>
 <link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,900;1,9..144,500&family=Hanken+Grotesk:wght@400;500&display=swap" rel="stylesheet"/>
 <style>
@@ -825,12 +895,112 @@ const server = http.createServer(async (req, res) => {
       return res.end(ok ? "ok" : "no");
     }
 
+    // End-to-end backend health (see checkHealth above). Answered before the
+    // rate-limiter/auth so the bot's poll always gets through. 200 when the box
+    // can reach the open web, 503 when it can't → the bot gates the whole fleet
+    // on this so a dead backend stops the dispenser handing out dead links.
+    if (path === "/healthz") {
+      const h = await checkHealth();
+      res.writeHead(h.ok ? 200 : 503, {
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store",
+      });
+      return res.end(JSON.stringify({ ok: h.ok, ms: h.ms, canaryStatus: h.status, error: h.error }));
+    }
+
     const ip = clientIp(req);
 
     // General per-IP request ceiling (stops runaway scripts; generous for NATs).
     if (!httpLimiter(ip)) {
       res.writeHead(429, { "Content-Type": "text/plain", "Retry-After": "60" });
       return res.end("Too many requests — slow down.");
+    }
+
+    // ---- Beta telemetry. The AI tab beacons ask/challenge/answer here (same-
+    // origin, so it rides whatever mirror the user is on and is never a new host
+    // for a school filter to see). We forward it server-side to the off-box KV
+    // collector; the browser/network never talks to the collector directly.
+    // Fire-and-forget, body-capped, failures swallowed. Anonymous (random sid).
+    if (path === "/ai-metric" && req.method === "POST") {
+      let body = "";
+      req.on("data", (c) => { body += c; if (body.length > 2048) body = body.slice(0, 2048); });
+      req.on("end", () => {
+        try {
+          fetch("https://hx-ai-beta.clarity-hq.workers.dev/ai-metric", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body,
+          }).catch(() => {});
+        } catch {}
+        res.writeHead(204);
+        res.end();
+      });
+      req.on("error", () => { try { res.writeHead(204); res.end(); } catch {} });
+      return;
+    }
+
+    // ---- Halcyon AI cheap-API fallback engine (PRE-BUILT; inactive unless
+    // HALCYON_AI_KEY is set → 503). Streams an OpenAI-compatible chat completion
+    // from the configured provider; the key never leaves this server. Rate-limited
+    // above like /ai-metric. The browser's "llm" engine (public/proxy.js) POSTs
+    // {messages:[{role,content}]} here and streams the SSE back. See the AI config
+    // block near the top + project_halcyon_ai in memory.
+    if (path === "/ai-llm") {
+      res.setHeader("Access-Control-Allow-Origin", req.headers.origin || "*");
+      res.setHeader("Vary", "Origin");
+      res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+      res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+      if (req.method === "OPTIONS") { res.writeHead(204); return res.end(); }
+      if (req.method !== "POST") { res.writeHead(405, { "Content-Type": "text/plain" }); return res.end("POST only"); }
+      if (!AI_LLM_KEY) { res.writeHead(503, { "Content-Type": "text/plain" }); return res.end("AI engine not configured"); }
+      let body = "";
+      let tooBig = false;
+      req.on("data", (c) => { body += c; if (body.length > 512 * 1024) { tooBig = true; req.destroy(); } });
+      req.on("end", async () => {
+        if (tooBig) { try { res.writeHead(413); res.end("too large"); } catch {} return; }
+        let messages;
+        try { messages = JSON.parse(body).messages; } catch { res.writeHead(400); return res.end("bad json"); }
+        if (!Array.isArray(messages)) { res.writeHead(400); return res.end("no messages"); }
+        // Keep only well-formed user/assistant turns; cap how many we forward.
+        messages = messages
+          .filter((m) => m && (m.role === "user" || m.role === "assistant") && m.content != null)
+          .slice(-AI_LLM_MAXTURNS);
+        if (!messages.length) { res.writeHead(400); return res.end("no messages"); }
+        const payload = {
+          model: AI_LLM_MODEL,
+          stream: true,
+          messages: [{ role: "system", content: AI_LLM_SYSTEM }, ...messages],
+        };
+        try {
+          const upstream = await fetch(AI_LLM_BASE + "/chat/completions", {
+            method: "POST",
+            headers: { "content-type": "application/json", authorization: "Bearer " + AI_LLM_KEY },
+            body: JSON.stringify(payload),
+          });
+          if (!upstream.ok || !upstream.body) {
+            res.writeHead(502, { "Content-Type": "text/plain" });
+            return res.end("AI upstream error " + upstream.status);
+          }
+          res.writeHead(200, {
+            "Content-Type": "text/event-stream; charset=utf-8",
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+          });
+          const reader = upstream.body.getReader();
+          req.on("close", () => { try { reader.cancel(); } catch {} });
+          for (;;) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            res.write(Buffer.from(value));
+          }
+          res.end();
+        } catch (e) {
+          try { if (!res.headersSent) { res.writeHead(502, { "Content-Type": "text/plain" }); res.end("AI error"); } else res.end(); } catch {}
+        }
+      });
+      req.on("error", () => { try { if (!res.headersSent) res.writeHead(400); res.end(); } catch {} });
+      return;
     }
 
     // ---- Accounts & profiles. Reachable without the proxy gate (logging in

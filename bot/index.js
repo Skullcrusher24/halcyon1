@@ -43,7 +43,7 @@ import {
 } from "discord.js";
 import { resolve4 } from "node:dns/promises";
 import { readFile, appendFile, writeFile } from "node:fs/promises";
-import { probe, StatusMonitor, formatAlert, STATE_EMOJI, UP, DEGRADED, DOWN } from "./health.js";
+import { probe, probeCatalog, probeBackend, StatusMonitor, formatAlert, STATE_EMOJI, UP, DEGRADED, DOWN } from "./health.js";
 
 const TOKEN = process.env.DISCORD_TOKEN;
 const CLIENT_ID = process.env.DISCORD_CLIENT_ID;
@@ -70,6 +70,10 @@ const STATUS_ALERT_CHANNEL_ID = process.env.STATUS_ALERT_CHANNEL_ID || "";
 const STATUS_ALERT_ROLE_ID = process.env.STATUS_ALERT_ROLE_ID || "";
 // How many polls in a row a new state must hold before it's alerted (anti-flap).
 const STATUS_CONFIRM = Number(process.env.STATUS_CONFIRM_THRESHOLD || 2);
+// Also probe each healthy mirror's /games.json catalog, so a broken Games tab
+// (e.g. the build-script regression that 404'd games.json while the page stayed
+// up) actually pages the ops channel. Set GAMES_CHECK=0 to turn it off.
+const GAMES_CHECK = process.env.GAMES_CHECK !== "0";
 
 // --- Weekly heartbeat ---
 // A once-a-week community "check-in" post (links up, member count, a friendly
@@ -85,14 +89,25 @@ const HEARTBEAT_ENABLED = String(process.env.HEARTBEAT_ENABLED ?? "1") !== "0";
 const HEARTBEAT_TEST = String(process.env.HEARTBEAT_TEST ?? "0") === "1"; // fire once on boot (verify)
 let heartbeatLastDate = null; // "YYYY-MM-DD" (UTC) of the last fire, persisted
 // Dispenser weekly quota — a LADDER, never unlimited (except staff, an admin
-// convenience). Base for everyone, a bump for boosters, and higher caps the more
-// invites you've earned (the invite-reward roles). Highest matching tier wins.
+// convenience). Base for everyone, a bump for boosters. Highest matching tier wins.
+// NOTE (2026-12-26): the INVITE tiers are FROZEN. InviteForge retired invite-reward
+// roles on 2026-12-20 (Discord's Platform Manipulation Policy flags "invite rewards"
+// as artificial membership inflation), so no new member can earn Recruiter/Connector/
+// Ambassador anymore. We still HONOR the roles for members who already hold them (see
+// limitFor below), but the bot no longer advertises inviting as a way to raise your
+// cap. Do NOT re-add an invite→role incentive — it's the exact mechanic the policy
+// discourages. Boost + base are the live levers.
 const DISPENSE_WEEKLY_LIMIT = Number(process.env.HALCYON_DISPENSE_WEEKLY || 3); // base, no role
 const DISPENSE_BOOSTER_LIMIT = Number(process.env.HALCYON_DISPENSE_BOOSTER || 8); // server boosters
 const DISPENSE_FILE = process.env.HALCYON_DISPENSE_FILE || "/data/state/dispense.json";
 const STAFF_UNLIMITED = (process.env.HALCYON_STAFF_UNLIMITED || "1") !== "0"; // staff bypass the cap
+// Where the public dispenser panel lives. If set, the bot EDITS that panel in place on
+// boot (and records it after /dispenser) so its copy stays current with no staff re-post.
+const DISPENSE_CHANNEL_ID = process.env.DISPENSE_CHANNEL_ID || "";
+const DISPENSE_PANEL_FILE = process.env.HALCYON_DISPENSE_PANEL_FILE || "/data/state/dispense-panel.json";
 // Invite-reward tiers: "RoleName:weeklyLimit" pairs. Role names resolved to IDs on
-// ready. Climbing tiers (more invites) = more weekly links.
+// ready. FROZEN (see above) — kept only to honor existing role-holders' caps; no new
+// grants happen now that InviteForge no longer assigns these roles.
 const DISPENSE_TIERS = (process.env.HALCYON_DISPENSE_TIERS || "Recruiter:5,Connector:8,Ambassador:12,Booster:8")
   .split(",")
   .map((s) => s.trim())
@@ -106,6 +121,13 @@ const DISPENSE_TIERS = (process.env.HALCYON_DISPENSE_TIERS || "Recruiter:5,Conne
 const GATE_URL =
   process.env.HALCYON_GATE_URL ||
   (() => { try { return new URL(LINKS_URL).origin; } catch { return ""; } })();
+// Backend end-to-end health. Every front funnels to a backend's wisp tunnel; the
+// per-front page-probe can't see a dead backend (CDN static fronts still serve
+// their shell), so we also hit the backend's /healthz (real outbound canary) and
+// gate the fleet on it — a dead backend stops the dispenser handing out links
+// that load but can't proxy. Comma-list for future multi-backend; empty = off.
+const BACKEND_HEALTH_URLS = (process.env.HALCYON_BACKEND_HEALTH_URL || "")
+  .split(",").map((s) => s.trim()).filter(Boolean);
 // --- Filter Fleet /check ---
 // /check <url> queries the user's own filter-checker fleet (the Filter Fleet API)
 // and shows which school filters block vs clear the domain — the in-house version
@@ -594,25 +616,55 @@ function hostLabel(url) {
 async function probeAll() {
   const mirrors = await fetchMirrors();
   const results = await Promise.all(mirrors.map((m) => probe(m.url)));
+  // Only check the games catalog on mirrors whose PAGE is healthy. If the whole
+  // mirror is down, the page alert already covers it and a games.json failure is
+  // just a symptom; checking only UP fronts keeps the games signal clean and
+  // avoids double-paging. A front that's up but serving a broken catalog is the
+  // one case the page probe misses — and the one this catches.
+  let catalogs = [];
+  if (GAMES_CHECK) {
+    const live = results.filter((r) => r.state === UP);
+    catalogs = await Promise.all(live.map((r) => probeCatalog(r.url)));
+  }
   let gate = null;
   if (GATE_URL) {
     const up = await ping(GATE_URL);
     gate = { url: GATE_URL, state: up ? UP : DOWN, reason: up ? "ok" : "unreachable", gate: true };
   }
-  return { results, gate };
+  // End-to-end backend health — the one thing the per-front probe can't see.
+  let backends = [];
+  if (BACKEND_HEALTH_URLS.length) {
+    backends = await Promise.all(BACKEND_HEALTH_URLS.map((u) => probeBackend(u)));
+  }
+  return { results, catalogs, gate, backends };
+}
+
+// Is the proxy backend usable? Gates the dispenser so a dead backend never yields
+// a link that loads but can't proxy. Fail-open when unconfigured or still unknown
+// (cold start); blocks only on a CONFIRMED-down backend (StatusMonitor debounces
+// transients). With one backend today this is simply "is it down"; the list form
+// extends to per-front backend mapping when a second backend lands.
+function backendOk() {
+  if (!BACKEND_HEALTH_URLS.length) return true;
+  return BACKEND_HEALTH_URLS.some((u) => monitor.stateOf(u) !== DOWN);
 }
 
 // Public board content — an honest summary. A mirror counts as healthy only if
 // it's actually serving the Halcyon page; per-host detail is kept for the ops
 // channel rather than shown to everyone.
-function statusPayload({ results, gate }) {
+function statusPayload({ results, gate, backends = [] }) {
   const total = results.length;
   const up = results.filter((r) => r.state === UP).length;
   const gateBad = gate && gate.state !== UP;
+  // Every front tunnels through a backend; if they're all down, even fronts whose
+  // shell still loads can't proxy — say so loudly, since the mirror count lies here.
+  const backendBad = backends.length > 0 && backends.every((b) => b.state !== UP);
 
   const header =
     total === 0
       ? "⚪ **No mirrors configured**"
+      : backendBad
+      ? "🔴 **Proxy backend down — links won't load right now**"
       : up === total && !gateBad
       ? "🟢 **All systems operational**"
       : up === 0
@@ -659,7 +711,13 @@ async function postAlerts(transitions) {
     return console.error("[status] alert channel missing/not text — check STATUS_ALERT_CHANNEL_ID + bot access");
   }
   for (const t of transitions) {
-    const label = t.result.gate ? "login gate" : hostLabel(t.key);
+    const label = t.result.backend
+      ? "proxy backend"
+      : t.result.gate
+      ? "login gate"
+      : t.result.catalog
+      ? `games · ${hostLabel(t.key)}`
+      : hostLabel(t.key);
     const line = formatAlert(t, { label, roleId: STATUS_ALERT_ROLE_ID });
     await ch.send(line).catch((e) => console.error("[status] alert send failed:", e.message));
   }
@@ -674,7 +732,7 @@ async function pollCycle() {
   if (!statusMessage) await ensureStatusMessage(payload);
   else await statusMessage.edit(payload).catch(async () => { statusMessage = null; await ensureStatusMessage(payload); });
 
-  const all = [...snap.results, ...(snap.gate ? [snap.gate] : [])];
+  const all = [...snap.results, ...(snap.catalogs || []), ...(snap.gate ? [snap.gate] : []), ...(snap.backends || [])];
   const transitions = monitor.update(all);
   if (transitions.length) {
     console.log("[status] " + transitions.map((t) => `${hostLabel(t.key)} ${t.from}→${t.to}`).join(", "));
@@ -833,6 +891,11 @@ client.once("ready", async () => {
   console.log(`Halcyon bot online as ${client.user.tag}`);
   await buildTierRoleLimits().catch(() => {});
   await loadDispenseCounts().catch(() => {});
+  if (DISPENSE_CHANNEL_ID) {
+    await refreshDispenserPanel().catch((e) => console.error("[dispense] panel refresh failed:", e.message));
+  } else {
+    console.log("[dispense] DISPENSE_CHANNEL_ID not set — panel auto-refresh off (post with /dispenser)");
+  }
   console.log(
     `BYOD: ${MEMBER_ROLE_ID ? "verified-member-gated" : "any member"}, ` +
       `server IP ${SERVER_IP || "(unknown)"}, ${MAX_PER_DAY}/user/day → ${DOMAINS_FILE}`
@@ -841,7 +904,7 @@ client.once("ready", async () => {
     await pollCycle().catch((e) => console.error("[status] first poll failed:", e.message));
     setInterval(() => pollCycle().catch(() => {}), Math.max(1, STATUS_INTERVAL_MIN) * 60000);
     console.log(
-      `[status] polling every ${STATUS_INTERVAL_MIN}m, confirm=${STATUS_CONFIRM}, ` +
+      `[status] polling every ${STATUS_INTERVAL_MIN}m, confirm=${STATUS_CONFIRM}, games-check ${GAMES_CHECK ? "on" : "off"}, ` +
         (STATUS_ALERT_CHANNEL_ID ? `alerts → channel ${STATUS_ALERT_CHANNEL_ID}` : "alerts off (set STATUS_ALERT_CHANNEL_ID)")
     );
   } else {
@@ -1007,6 +1070,10 @@ function shuffle(a) {
 async function pickLiveMirror(terms = []) {
   const mirrors = (await fetchMirrors()).filter((m) => linkMatchesTerms(m, terms));
   if (!mirrors.length) return { mirror: null, reason: "none" };
+  // If the backend every front tunnels through is confirmed down, even a front
+  // whose shell loads (CDN static fronts) can't proxy — don't spend a quota link
+  // on a dead one. The dispenser maps this to the friendly "try again" reply.
+  if (!backendOk()) return { mirror: null, reason: "backend-down" };
   // Prefer hosts the background poller last saw UP; fall back to all when the
   // poller is cold/disabled (stateOf → null for every host).
   let pool = mirrors.filter((m) => monitor.stateOf(m.url) === UP);
@@ -1031,7 +1098,7 @@ function buildDispenserPanel() {
     .setTitle("🌿 Halcyon Link Dispenser")
     .setDescription(
       "Press the button for a **working Halcyon link**, picked live right now — only you can see it.\n\n" +
-        `🎟️ **${DISPENSE_WEEKLY_LIMIT} free links a week** — invite friends or boost the server for more.\n` +
+        `🎟️ **${DISPENSE_WEEKLY_LIMIT} free links a week** — boost the server for more.\n` +
         "🔁 **Blocked at school?** Press again for a different one.\n" +
         "✅ Every link is health-checked the moment you ask, so you won't get a dead one.\n" +
         "🔒 Keep links in the server — don't repost them publicly, or they get blocked faster."
@@ -1044,6 +1111,61 @@ function buildDispenserPanel() {
       .setStyle(ButtonStyle.Success)
   );
   return { embeds: [embed], components: [row] };
+}
+
+// The posted panel is a single persistent message, so to keep its copy current we edit
+// it in place rather than re-posting. We remember which message it is ({channelId,
+// messageId}) across restarts via the state volume.
+const DISPENSE_PANEL_TITLE = "🌿 Halcyon Link Dispenser";
+async function loadPanelRef() {
+  try { return JSON.parse(await readFile(DISPENSE_PANEL_FILE, "utf8")); }
+  catch { return {}; }
+}
+async function savePanelRef(channelId, messageId) {
+  try { await writeFile(DISPENSE_PANEL_FILE, JSON.stringify({ channelId, messageId })); }
+  catch (e) { console.error("[dispense] panel ref save failed:", e.message); }
+}
+// On boot, make the posted panel in DISPENSE_CHANNEL_ID match buildDispenserPanel():
+//   1) edit the message we last tracked (if it's still in that channel), else
+//   2) adopt any panel the bot already posted there (match by embed title) — this is
+//      what refreshes the old pre-existing panel the first time — else
+//   3) post a fresh one. Always records the message so later boots just edit it.
+async function refreshDispenserPanel() {
+  if (!DISPENSE_CHANNEL_ID) return;
+  let channel;
+  try { channel = await client.channels.fetch(DISPENSE_CHANNEL_ID); }
+  catch (e) { return console.error("[dispense] panel channel fetch failed:", e.message); }
+  if (!channel?.isTextBased?.()) return console.error("[dispense] DISPENSE_CHANNEL_ID is not a text channel");
+  const payload = buildDispenserPanel();
+
+  // 1) edit the message we last tracked (only if it's in this channel)
+  const ref = await loadPanelRef();
+  if (ref.messageId && ref.channelId === DISPENSE_CHANNEL_ID) {
+    try {
+      const msg = await channel.messages.fetch(ref.messageId);
+      await msg.edit(payload);
+      return console.log(`[dispense] panel refreshed in place (${ref.messageId})`);
+    } catch { /* deleted / not found — fall through to adopt or post */ }
+  }
+  // 2) adopt any existing panels the bot posted here (fixes a stale pre-existing panel)
+  try {
+    const recent = await channel.messages.fetch({ limit: 50 });
+    const mine = recent.filter(
+      (m) => m.author?.id === client.user.id && m.embeds?.[0]?.title === DISPENSE_PANEL_TITLE
+    );
+    if (mine.size) {
+      for (const m of mine.values()) { try { await m.edit(payload); } catch {} }
+      const newest = mine.first(); // fetch() returns newest-first
+      await savePanelRef(DISPENSE_CHANNEL_ID, newest.id);
+      return console.log(`[dispense] panel adopted + refreshed (${mine.size} found, tracking ${newest.id})`);
+    }
+  } catch (e) { console.error("[dispense] panel scan failed:", e.message); }
+  // 3) nothing to edit — post a fresh panel
+  try {
+    const msg = await channel.send(payload);
+    await savePanelRef(DISPENSE_CHANNEL_ID, msg.id);
+    console.log(`[dispense] panel posted fresh (${msg.id})`);
+  } catch (e) { console.error("[dispense] panel post failed:", e.message); }
 }
 
 // --- dispenser weekly quota -------------------------------------------------
@@ -1085,7 +1207,7 @@ async function buildTierRoleLimits() {
     }
     const ladder = [...tierRoleLimits.values()].sort((a, b) => a - b).join("/") || "none";
     console.log(
-      `[dispense] base ${DISPENSE_WEEKLY_LIMIT}/wk · booster ${DISPENSE_BOOSTER_LIMIT} · invite tiers ${ladder} · staff ${STAFF_UNLIMITED ? "unlimited" : "base"}`
+      `[dispense] base ${DISPENSE_WEEKLY_LIMIT}/wk · booster ${DISPENSE_BOOSTER_LIMIT} · invite tiers ${ladder} (frozen — legacy holders only) · staff ${STAFF_UNLIMITED ? "unlimited" : "base"}`
     );
   } catch (e) {
     console.error("[dispense] couldn't resolve tier roles:", e.message);
@@ -1143,7 +1265,7 @@ function buildDispenseReplyPayload(pick, remaining, limit) {
     ? "✨ _Unlimited (staff)._"
     : remaining > 0
       ? `_${remaining} of ${limit} links left this week. Blocked? Tap **Another**._`
-      : "_That was your last link this week — resets Monday. 📈 Invite friends to raise your weekly limit._";
+      : "_That was your last link this week — resets Monday. 🚀 Boost the server to raise your weekly limit._";
   const embed = new EmbedBuilder()
     .setColor(BRAND)
     .setTitle("🌿 Here's your link")
@@ -1189,9 +1311,7 @@ client.on("interactionCreate", async (i) => {
               .setTitle("🚦 Out of links this week")
               .setDescription(
                 `You've used all **${gate.limit}** of your links this week — they reset <t:${reset}:R>.\n\n` +
-                  "📈 **Want more each week?** Invite friends to climb the reward tiers " +
-                  "(**Recruiter → Connector → Ambassador** — more invites, more weekly links), " +
-                  "or 🚀 **boost the server** for a bump."
+                  "🚀 **Want more each week?** Boost the server for a higher weekly cap."
               ),
           ],
         });
@@ -1257,7 +1377,8 @@ client.on("interactionCreate", async (i) => {
     } else if (i.commandName === "dispenser") {
       // Post the persistent public panel (everyone sees the button), then confirm
       // privately to the staff member who ran it.
-      await i.channel.send(buildDispenserPanel());
+      const panelMsg = await i.channel.send(buildDispenserPanel());
+      await savePanelRef(i.channelId, panelMsg.id);
       await i.reply({
         content: "✅ Dispenser panel posted in this channel. Members tap the button to get a live link.",
         flags: MessageFlags.Ephemeral,
